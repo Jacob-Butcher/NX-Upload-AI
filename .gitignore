@@ -1,0 +1,18 @@
+# Build output
+build/
+*.nro
+*.elf
+*.nacp
+*.nso
+*.map
+
+# Generated from web/index.html at build time
+src/html_data.c
+
+# Host test binaries built by tests/Makefile
+tests/build/
+
+# Licensed font - users must provide their own (see README)
+romfs/font/*.ttc
+romfs/font/*.ttf
+romfs/font/*.otf
