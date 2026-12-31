@@ -18,6 +18,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Fetch CJK font (not in repo, licensed/open font)
+        run: |
+          mkdir -p romfs/font
+          curl -fL -o romfs/font/msyh.ttc \
+            https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf
+          ls -lh romfs/font/
+
       - name: Host tests
         run: |
           if command -v cc >/dev/null 2>&1; then
