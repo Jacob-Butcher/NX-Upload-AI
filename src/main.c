@@ -292,13 +292,23 @@ static void draw_ui(void){
     }
 
     // ---- middle card: pending confirmation / uploading / server off ----
-    int pending = (mcpui_pending_state() == 1);
+    int pending = (mcpui_pending_state() == 1) || (mcpui_http_pending_state() == 1);
     if (pending){
+        // MCP writes take the amber card first; staged HTTP uploads use the
+        // same card with their own description line.
+        const char *line1, *line2;
+        if (mcpui_pending_state() == 1){
+            line1 = "AI 请求写入，等待你确认（120 秒内有效）";
+            line2 = mcpui_pending_display();
+        } else {
+            line1 = "上传请求待确认（120 秒内有效）";
+            line2 = mcpui_http_pending_display();
+        }
         draw_glass(44, 340, SCREEN_W - 88, 96, 22, 44, 130);
         roundedRectangleRGBA(ren, 44, 340, SCREEN_W - 44, 436, 22, 255, 190, 90, 140);
         hlineRGBA(ren, 80, SCREEN_W - 130, 341, 255, 220, 150, 90);
-        draw_text(80, 350, "AI 请求写入，等待你确认（120 秒内有效）", f_tiny, amber_dim);
-        snprintf(buf, sizeof(buf), "%.52s", mcpui_pending_display());
+        draw_text(80, 350, line1, f_tiny, amber_dim);
+        snprintf(buf, sizeof(buf), "%.52s", line2);
         draw_text(80, 380, buf, f_sub, white);
         // A allow pill
         {
@@ -451,7 +461,7 @@ int main(int argc, char **argv){
     while (appletMainLoop() && !g.stop_requested){
         padUpdate(&pad);
         u64 kDown = padGetButtonsDown(&pad);
-        int pending = (mcpui_pending_state() == 1);
+        int pending = (mcpui_pending_state() == 1) || (mcpui_http_pending_state() == 1);
 
         if (kDown & HidNpadButton_Plus){
             g.stop_requested = 1;

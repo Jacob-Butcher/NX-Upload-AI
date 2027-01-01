@@ -230,6 +230,63 @@ int main(void){
                "\"content\":\"ok now\"}}}", &ctx) == 200
           && strstr(out, "wrote"), "FREE mode writes directly");
 
+    // HTTP write gate (used by PUT /files and multipart staging)
+    {
+        char reason[192];
+        mcpui_set_mode(MCP_RW_RO);
+        CHECK(mcp_http_gate("switch/x.txt", reason, sizeof(reason)) == 2,
+              "http gate RO refuses");
+        mcpui_set_mode(MCP_RW_ASK);
+        CHECK(mcp_http_gate("switch/x.txt", reason, sizeof(reason)) == 1,
+              "http gate ASK stages for confirmation");
+        CHECK(mcp_http_gate("atmosphere/contents/x.cfg", reason, sizeof(reason)) == 2,
+              "http gate protects atmosphere even in ASK");
+        mcpui_set_mode(MCP_RW_FREE);
+        CHECK(mcp_http_gate("switch/x.txt", reason, sizeof(reason)) == 0,
+              "http gate FREE allows");
+        CHECK(mcp_http_gate("../evil", reason, sizeof(reason)) == 2,
+              "http gate refuses traversal");
+    }
+
+    // staged HTTP upload slot: queue -> approve -> executor moves the file
+    {
+        system("mkdir -p 'sdmc:/switch/.nxu_pending'");
+        FILE *f = fopen("sdmc:/switch/.nxu_pending/test_stage.bin", "wb");
+        fwrite("STAGED", 1, 6, f);
+        fclose(f);
+        char token[40];
+        CHECK(mcpui_http_pending_create("上传 test_stage.bin",
+              "[{\"tmp\":\"switch/.nxu_pending/test_stage.bin\",\"dest\":\"switch/ai/staged.bin\"}]",
+              token, sizeof(token)) == 0, "http pending queued");
+        CHECK(mcpui_http_pending_state() == 1, "http pending waiting");
+        mcpui_approve(token);
+        CHECK(mcpui_http_pending_state() == 2, "http pending approved");
+        mcpui_http_tick();
+        CHECK(mcpui_http_pending_state() == 0, "http pending cleared after tick");
+        FILE *g = fopen("sdmc:/switch/ai/staged.bin", "rb");
+        CHECK(g != NULL, "staged file moved to destination");
+        if (g){
+            char cbuf[8] = {0};
+            fread(cbuf, 1, 6, g);
+            fclose(g);
+            CHECK(strcmp(cbuf, "STAGED") == 0, "staged content intact");
+        }
+
+        // deny path destroys the staged file
+        f = fopen("sdmc:/switch/.nxu_pending/test_stage2.bin", "wb");
+        fwrite("BYE", 1, 3, f);
+        fclose(f);
+        CHECK(mcpui_http_pending_create("上传 2",
+              "[{\"tmp\":\"switch/.nxu_pending/test_stage2.bin\",\"dest\":\"switch/ai/no.bin\"}]",
+              token, sizeof(token)) == 0, "second http pending queued");
+        mcpui_deny(token);
+        mcpui_http_tick();
+        g = fopen("sdmc:/switch/.nxu_pending/test_stage2.bin", "rb");
+        CHECK(g == NULL, "denied staged file destroyed");
+        g = fopen("sdmc:/switch/ai/no.bin", "rb");
+        CHECK(g == NULL, "denied upload never reached destination");
+    }
+
     // read-only mode
     cfg_read_only = 1;
     CHECK(call("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\","

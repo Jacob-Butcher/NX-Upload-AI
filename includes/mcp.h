@@ -72,3 +72,34 @@ const char *mcpui_pending_token(void);
 // Resolve the pending write (NULL token = the current one).
 void mcpui_approve(const char *token);
 void mcpui_deny(const char *token);
+
+/* ---- Shared write guards (used by MCP tools AND the raw HTTP layer) ---- */
+
+// 1 when rel is rejected by hard protections: global read_only=1 or a
+// cfg_protect prefix match. Applies to every write channel.
+int mcp_hard_blocked(const char *rel, char *msg, size_t msgsz);
+
+// 1 when rel is a safe relative path (no leading '/', no "..", no '\\', no ':').
+int mcp_safe_rel(const char *rel);
+
+// HTTP write gate decision for a write with target rel:
+//   0 = write directly (mode FREE)
+//   1 = stage the write into switch/.nxu_pending/ and queue a confirmation
+//   2 = refuse outright (AI mode is read-only)
+// reason receives a human-readable Chinese message on 1/2.
+int mcp_http_gate(const char *rel, char *reason, size_t rsz);
+
+/* ---- HTTP upload pending slot (staged uploads awaiting A/X) ---- */
+
+// Queues a staged upload. pairs_json is a JSON array of
+// {"tmp":"<rel>","dest":"<rel>"} entries (paths relative to cfg_root).
+// desc is shown on the Switch screen. Returns 0 on success, -1 if the
+// slot is busy.
+int  mcpui_http_pending_create(const char *desc, const char *pairs_json,
+                               char *token_out, size_t token_sz);
+int         mcpui_http_pending_state(void);      // 0 none, 1 waiting, 2 approved, 3 denied
+const char *mcpui_http_pending_display(void);
+const char *mcpui_http_pending_token(void);
+// Must be called from the server thread periodically: executes approved
+// moves, deletes denied/expired staging files (TTL 120 s).
+void mcpui_http_tick(void);

@@ -399,9 +399,15 @@ static void reply_rpc_error(OutBuf *o, int code, const char *msg){
 /* NRO verification                                                   */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Shared write guards                                                */
+/* ------------------------------------------------------------------ */
+
+static int effective_mode(void);   // defined in the AI gate section below
+
 // MCP paths are stricter than the browser's: reject ".." segments outright
 // so an AI agent cannot accidentally write to the root of the sandbox.
-static int mcp_safe_rel(const char *rel){
+int mcp_safe_rel(const char *rel){
     if (!rel || !rel[0]) return 0;
     if (rel[0] == '/' || strchr(rel, '\\') || strchr(rel, ':')) return 0;
     char buf[512];
@@ -444,8 +450,10 @@ static int mcp_path_protected(const char *rel){
 }
 
 // Shared guard for hard protections that never soften: global read-only
-// mode and the protected path list. Softer gates (AI mode) live in mcp_gate.
-static int mcp_write_blocked(const char *rel, char *msg, size_t msgsz){
+// mode and the protected path list. Applies to every write channel (MCP
+// tools, browser uploads, curl -T); softer gates (AI mode) live in
+// mcp_gate / mcp_http_gate.
+int mcp_hard_blocked(const char *rel, char *msg, size_t msgsz){
     if (cfg_read_only){
         snprintf(msg, msgsz, "read-only mode is enabled (read_only=1)");
         return 1;
@@ -453,6 +461,33 @@ static int mcp_write_blocked(const char *rel, char *msg, size_t msgsz){
     if (mcp_path_protected(rel)){
         snprintf(msg, msgsz,
                  "path is protected by cfg_protect; remove it from the protect list to allow");
+        return 1;
+    }
+    return 0;
+}
+
+// HTTP write gate: FREE -> direct, ASK -> stage and confirm, RO -> refuse.
+int mcp_http_gate(const char *rel, char *reason, size_t rsz){
+    if (!mcp_safe_rel(rel)){
+        snprintf(reason, rsz, "path escapes root");
+        return 2;
+    }
+    char why[160];
+    if (mcp_hard_blocked(rel, why, sizeof(why))){
+        snprintf(reason, rsz, "%s", why);
+        return 2;
+    }
+    int mode = effective_mode();
+    if (mode == MCP_RW_RO){
+        snprintf(reason, rsz,
+                 "AI 权限为只读模式：写入已锁定。按 Y 切换到「确认后执行」或「自由写入」后再试。"
+                 "(AI mode is read-only)");
+        return 2;
+    }
+    if (mode == MCP_RW_ASK){
+        snprintf(reason, rsz,
+                 "已暂存待确认：请在 Switch 屏幕上按 A 允许或 X 拒绝（120 秒内有效）。"
+                 "(staged for confirmation)");
         return 1;
     }
     return 0;
@@ -475,7 +510,7 @@ static time_t s_pend_time  = 0;
 
 static int effective_mode(void){
     if (s_rw_mode < 0)
-        s_rw_mode = cfg_mcp_read_only ? MCP_RW_RO : MCP_RW_FREE;
+        s_rw_mode = cfg_mcp_mode;   // 0 free, 1 ask first (default), 2 read-only
     return s_rw_mode;
 }
 
@@ -528,6 +563,15 @@ static int mcp_gate(OutBuf *o, const char *root, const char *tool,
     return 0;
 }
 
+/* ---- HTTP staged-upload slot ---- */
+
+static char  *s_http_pairs = NULL;  // JSON array of {"tmp":rel,"dest":rel}
+static char   s_http_token[40];
+static char   s_http_disp[240];
+static volatile int s_http_state = 0; // 0 none, 1 waiting, 2 approved, 3 denied
+static unsigned s_http_seq = 0;
+static time_t s_http_time = 0;
+
 int mcpui_get_mode(void){ return effective_mode(); }
 
 void mcpui_set_mode(int mode){
@@ -546,12 +590,104 @@ void mcpui_approve(const char *token){
     if (s_pend_state == 1 &&
         (!token || !token[0] || strcmp(token, s_pend_token) == 0))
         s_pend_state = 2;
+    // staged HTTP uploads resolve on the same A/X press
+    if (s_http_state == 1 &&
+        (!token || !token[0] || strcmp(token, s_http_token) == 0))
+        s_http_state = 2;
 }
 
 void mcpui_deny(const char *token){
     if ((s_pend_state == 1 || s_pend_state == 2) &&
         (!token || !token[0] || strcmp(token, s_pend_token) == 0))
         s_pend_state = 3;
+    // staged HTTP uploads resolve on the same A/X press
+    if ((s_http_state == 1) &&
+        (!token || !token[0] || strcmp(token, s_http_token) == 0))
+        s_http_state = 3;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP staged-upload: queue + executor                               */
+/* ------------------------------------------------------------------ */
+
+int mcpui_http_pending_create(const char *desc, const char *pairs_json,
+                              char *token_out, size_t token_sz){
+    if (s_http_state != 0) return -1;
+    s_http_seq++;
+    snprintf(s_http_token, sizeof(s_http_token), "%08x",
+             (unsigned)(s_http_seq * 2246822519u));
+    free(s_http_pairs);
+    s_http_pairs = strdup(pairs_json ? pairs_json : "[]");
+    snprintf(s_http_disp, sizeof(s_http_disp), "%s", desc);
+    s_http_state = 1;
+    s_http_time = time(NULL);
+    if (token_out && token_sz) snprintf(token_out, token_sz, "%s", s_http_token);
+    return 0;
+}
+
+int mcpui_http_pending_state(void){ return s_http_state; }
+const char *mcpui_http_pending_display(void){
+    return s_http_state ? s_http_disp : "";
+}
+const char *mcpui_http_pending_token(void){ return s_http_token; }
+
+// Iterates a JSON array: given a pointer to the current position (start
+// with the '['), yields the next element span. Returns the position to
+// continue from, or NULL when the array ends.
+static const char *j_array_next(const char *p, const char **elem){
+    p = j_ws(p);
+    if (!p) return NULL;
+    if (*p == ','){ p = j_ws(p + 1); }
+    else if (*p == '['){ p = j_ws(p + 1); }
+    else if (*p == ']') return NULL;
+    else return NULL;
+    if (*p == ']') return NULL;
+    const char *start = p;
+    const char *end = j_skip_value(p);
+    if (!end) return NULL;
+    *elem = start;
+    return end;
+}
+
+// Applies the staged moves (approved=1) or deletes the staging files.
+// Paths in pairs_json are relative to cfg_root and were sandbox-checked
+// by the HTTP layer before staging.
+static void http_resolve(int approved){
+    char *pairs = s_http_pairs;
+    s_http_pairs = NULL;
+    s_http_state = 0;
+    s_http_disp[0] = 0;
+    s_http_token[0] = 0;
+    if (!pairs) return;
+
+    const char *p = pairs;
+    const char *elem;
+    while ((p = j_array_next(p, &elem)) != NULL){
+        char tmp[512] = "", dest[512] = "";
+        j_get_str(j_find_key(elem, "tmp"), tmp, sizeof(tmp));
+        j_get_str(j_find_key(elem, "dest"), dest, sizeof(dest));
+        if (!tmp[0]) continue;
+        if (approved && dest[0]){
+            char rel_parent[512];
+            snprintf(rel_parent, sizeof(rel_parent), "%s", dest);
+            char *slash = strrchr(rel_parent, '/');
+            if (slash){ *slash = 0; make_dirs(rel_parent); }
+            rename_path(tmp, dest);
+        } else {
+            delete_path(tmp);
+        }
+    }
+    free(pairs);
+}
+
+void mcpui_http_tick(void){
+    if (s_http_state == 2){
+        http_resolve(1);
+    } else if (s_http_state == 3){
+        http_resolve(0);
+    } else if (s_http_state == 1 && time(NULL) - s_http_time > PENDING_TTL){
+        http_resolve(0);   // expired: destroy the staged files
+    }
 }
 
 // Checks NRO magic and the header's declared load size.
@@ -754,6 +890,7 @@ static void tool_read_file(const char *root, const char *args, OutBuf *o){
 
 static void tool_write_file(const char *root, const char *args, OutBuf *o,
                             McpContext *ctx, int confirmed){
+    (void)ctx;
     char path[512] = "";
     const char *v = j_find_key(args, "path");
     if (!v || j_get_str(v, path, sizeof(path)) != 0 || !mcp_safe_rel(path)){
@@ -761,7 +898,7 @@ static void tool_write_file(const char *root, const char *args, OutBuf *o,
         return;
     }
     char why[160];
-    if (mcp_write_blocked(path, why, sizeof(why))){
+    if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
         return;
     }
@@ -822,6 +959,7 @@ static void tool_write_file(const char *root, const char *args, OutBuf *o,
 
 static void tool_make_directory(const char *root, const char *args, OutBuf *o,
                                 McpContext *ctx, int confirmed){
+    (void)ctx;
     char path[512] = "";
     const char *v = j_find_key(args, "path");
     if (!v || j_get_str(v, path, sizeof(path)) != 0 || !mcp_safe_rel(path)){
@@ -829,7 +967,7 @@ static void tool_make_directory(const char *root, const char *args, OutBuf *o,
         return;
     }
     char why[160];
-    if (mcp_write_blocked(path, why, sizeof(why))){
+    if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
         return;
     }
@@ -843,6 +981,7 @@ static void tool_make_directory(const char *root, const char *args, OutBuf *o,
 
 static void tool_delete_path(const char *root, const char *args, OutBuf *o,
                              McpContext *ctx, int confirmed){
+    (void)ctx;
     char path[512] = "";
     const char *v = j_find_key(args, "path");
     if (!v || j_get_str(v, path, sizeof(path)) != 0 || !mcp_safe_rel(path)){
@@ -850,7 +989,7 @@ static void tool_delete_path(const char *root, const char *args, OutBuf *o,
         return;
     }
     char why[160];
-    if (mcp_write_blocked(path, why, sizeof(why))){
+    if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
         return;
     }
@@ -882,6 +1021,7 @@ static void tool_delete_path(const char *root, const char *args, OutBuf *o,
 
 static void tool_move_file(const char *root, const char *args, OutBuf *o,
                            McpContext *ctx, int confirmed){
+    (void)ctx;
     char from[512] = "", to[512] = "";
     if (j_get_str(j_find_key(args, "from"), from, sizeof(from)) != 0 ||
         j_get_str(j_find_key(args, "to"), to, sizeof(to)) != 0 ||
@@ -890,8 +1030,8 @@ static void tool_move_file(const char *root, const char *args, OutBuf *o,
         return;
     }
     char why[160];
-    if (mcp_write_blocked(from, why, sizeof(why)) ||
-        mcp_write_blocked(to, why, sizeof(why))){
+    if (mcp_hard_blocked(from, why, sizeof(why)) ||
+        mcp_hard_blocked(to, why, sizeof(why))){
         reply_text(root, o, why, 1);
         return;
     }
@@ -925,6 +1065,7 @@ static void tool_verify_nro(const char *root, const char *args, OutBuf *o){
 
 static void tool_download_nro(const char *root, const char *args, OutBuf *o,
                               McpContext *ctx, int confirmed){
+    (void)ctx;
     char url[512] = "", path[512] = "";
     if (j_get_str(j_find_key(args, "url"), url, sizeof(url)) != 0 ||
         j_get_str(j_find_key(args, "path"), path, sizeof(path)) != 0 ||
@@ -933,7 +1074,7 @@ static void tool_download_nro(const char *root, const char *args, OutBuf *o,
         return;
     }
     char why[160];
-    if (mcp_write_blocked(path, why, sizeof(why))){
+    if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
         return;
     }

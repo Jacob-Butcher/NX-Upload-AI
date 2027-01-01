@@ -954,11 +954,14 @@ async function aiPoll(){
             body: 'MCPST',
         });
         if (res.ok){
-            const [mode, state, , display] = (await res.text()).trim().split('\t');
+            const [mode, state, , display, hstate, hdisplay] = (await res.text()).trim().split('\t');
             aiModeBtn.textContent = 'AI write: ' + (AI_MODE_NAMES[+mode] || mode);
             if (+state === 1){
                 aiPendingBox.style.display = '';
-                aiPendText.textContent = 'AI wants: ' + display;
+                aiPendText.textContent = 'AI 请求: ' + display;
+            } else if (+hstate === 1){
+                aiPendingBox.style.display = '';
+                aiPendText.textContent = '上传待确认: ' + hdisplay;
             } else {
                 aiPendingBox.style.display = 'none';
             }

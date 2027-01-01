@@ -33,7 +33,9 @@
 //   auth_pass=
 //   mcp_enable=1         0 disables the AI/MCP endpoint at POST /mcp
 //   mcp_token=           optional Bearer token accepted by POST /mcp
-//   mcp_read_only=0      1 makes all MCP tools read-only (AI cannot write)
+//   mcp_mode=1           AI write gate at startup: 0 free, 1 ask first
+//                        (default), 2 read-only
+//   mcp_read_only=0      legacy switch: 1 forces mode 2 unless mcp_mode is set
 //   protect=...          comma-separated path prefixes MCP tools must never
 //                        modify; defaults to bootloader/system/user data
 //   log=0                1 appends each request line to the log file below
@@ -52,7 +54,8 @@ extern char cfg_auth_pass[64];
 extern char cfg_auth_header[320]; // "Basic <base64>", empty when auth is off
 extern int  cfg_mcp_enable;       // 1 exposes POST /mcp for AI agents
 extern char cfg_mcp_token[128];   // optional Bearer token for POST /mcp
-extern int  cfg_mcp_read_only;    // 1 forces all MCP tools to be read-only
+extern int  cfg_mcp_mode;         // startup AI write gate: 0 free, 1 ask, 2 ro
+extern int  cfg_mcp_read_only;    // legacy: 1 forces mode 2 (see mcp_mode)
 extern char cfg_protect[512];     // comma-separated protected path prefixes
 
 // Reads NXU_CONFIG_PATH if it exists and applies it. A missing file leaves

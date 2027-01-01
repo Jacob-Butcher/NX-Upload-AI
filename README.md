@@ -169,6 +169,28 @@ Cursor / 其他 MCP 客户端配置：
 **典型 AI 更新流程**：AI 调用 `download_nro`（或从浏览器 `curl -T` 上传新 `.nro`）
 → `verify_nro` 校验 → `restart_into_nro(path, confirm=true)` → 应用退出后 hbmenu 自动启动新版本。
 
+### 上传大二进制（.nro / 固件 / 图片）
+
+`write_file` 仅适合 UTF-8 文本（上限 64 KB）。任意大小的二进制走流式 HTTP 端点：
+
+```sh
+# 上传任意大小文件（115 MB 的 .nro、png 均可，字节流直写 SD 卡不占内存）
+curl -T myapp.nro "http://192.168.5.21:8080/files?path=switch/myapp.nro"
+```
+
+该端点与 MCP 工具、浏览器上传共用同一套写入门：
+
+| AI 权限模式 | MCP 写工具 | `PUT /files` 与网页上传 | DEL/MKDIR/REN（HTTP） |
+|---|---|---|---|
+| 自由写入 | 直接执行 | 直接落盘 | 直接执行 |
+| **确认后执行** | 排队 → 屏幕/网页确认 → 执行 | **暂存到 `switch/.nxu_pending/`，屏幕弹卡，按 A 落盘 / X 销毁（120 秒超时）** | 拒绝（提示切换模式） |
+| 只读 | 拒绝 | 拒绝 | 拒绝 |
+
+因此 AI **无法通过裸 HTTP 绕过确认**：就算它不走 MCP 工具、直接 `curl` 上传，
+文件也只是停在暂存区，必须由人在 Switch 屏幕（或网页 Allow 按钮）批准才会移动到
+目标位置。保护路径（`atmosphere`、`Nintendo` 存档等）与全局 `read_only` 对所有通道
+一律硬拒绝。
+
 ### 防止 AI 危险操作
 
 AI 写权限三态（**网页上有"AI write"按钮可随时切换**，Switch 屏幕也会显示当前模式）：

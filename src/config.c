@@ -18,7 +18,9 @@ char cfg_auth_pass[64] = "";
 char cfg_auth_header[320] = "";
 int  cfg_mcp_enable = 1;
 char cfg_mcp_token[128] = "";
-int  cfg_mcp_read_only = 1;   // AI defaults to read-only; Y on screen / web button switches modes
+int  cfg_mcp_mode = 1;        // default: ask first (writes need user approval)
+int  cfg_mcp_read_only = 0;   // legacy compat; overrides mode when set
+static int cfg_mcp_mode_set = 0;
 char cfg_protect[512] =
     "atmosphere,bootloader,emummc,exosphere.bin,sept,Nintendo,switch/DBI/saves";
 
@@ -87,6 +89,12 @@ void config_load(void){
         else if (!strcmp(k, "auth_pass"))   snprintf(cfg_auth_pass, sizeof(cfg_auth_pass), "%s", v);
         else if (!strcmp(k, "mcp_enable"))  cfg_mcp_enable = atoi(v) ? 1 : 0;
         else if (!strcmp(k, "mcp_token"))   snprintf(cfg_mcp_token, sizeof(cfg_mcp_token), "%s", v);
+        else if (!strcmp(k, "mcp_mode")){
+            cfg_mcp_mode = atoi(v);
+            if (cfg_mcp_mode < 0) cfg_mcp_mode = 0;
+            if (cfg_mcp_mode > 2) cfg_mcp_mode = 2;
+            cfg_mcp_mode_set = 1;
+        }
         else if (!strcmp(k, "mcp_read_only")) cfg_mcp_read_only = atoi(v) ? 1 : 0;
         else if (!strcmp(k, "protect"))     snprintf(cfg_protect, sizeof(cfg_protect), "%s", v);
     }
@@ -99,4 +107,9 @@ void config_load(void){
         base64_encode(creds, b64, sizeof(b64));
         snprintf(cfg_auth_header, sizeof(cfg_auth_header), "Basic %s", b64);
     }
+
+    // Legacy mcp_read_only=1 forces read-only unless mcp_mode was explicit.
+    if (cfg_mcp_read_only && !cfg_mcp_mode_set) cfg_mcp_mode = 2;
+    if (cfg_mcp_mode < 0) cfg_mcp_mode = 0;
+    if (cfg_mcp_mode > 2) cfg_mcp_mode = 2;
 }

@@ -521,6 +521,21 @@ static void handle_client(int fd){
             }
 
             if (strcmp(verb, "DEL") == 0){
+                char whyc[192];
+                if (mcp_hard_blocked(arg[0] ? arg : ".", whyc, sizeof(whyc))){
+                    char body[384];
+                    snprintf(body, sizeof(body),
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n%s\n", whyc);
+                    send_str(fd, body);
+                    return;
+                }
+                if (mcpui_get_mode() != MCP_RW_FREE){
+                    send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                 "Connection: close\r\n\r\n"
+                                 "AI 权限非「自由写入」：删除已锁定。按 Y 切换模式或走 MCP（带确认）。\n");
+                    return;
+                }
                 if (cfg_read_only || !cfg_allow_delete){
                     send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
                                  "Connection: close\r\n\r\nDelete is disabled.\n");
@@ -538,6 +553,21 @@ static void handle_client(int fd){
 
 
             if (strcmp(verb, "MKDIR") == 0){
+                char whyc[192];
+                if (mcp_hard_blocked(arg[0] ? arg : ".", whyc, sizeof(whyc))){
+                    char body[384];
+                    snprintf(body, sizeof(body),
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n%s\n", whyc);
+                    send_str(fd, body);
+                    return;
+                }
+                if (mcpui_get_mode() != MCP_RW_FREE){
+                    send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                 "Connection: close\r\n\r\n"
+                                 "AI 权限非「自由写入」：已锁定。按 Y 切换模式或走 MCP（带确认）。\n");
+                    return;
+                }
                 if (cfg_read_only){
                     send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
                                  "Connection: close\r\n\r\nRead-only mode.\n");
@@ -559,6 +589,30 @@ static void handle_client(int fd){
             }
 
             if (strcmp(verb, "REN") == 0){
+                char whyc[192];
+                char ren_from[300] = {0}, ren_to[300] = {0};
+                if (arg[0]){
+                    char *tab2 = strchr(arg, '\t');
+                    if (tab2){
+                        snprintf(ren_from, sizeof(ren_from), "%.*s", (int)(tab2 - arg), arg);
+                        snprintf(ren_to, sizeof(ren_to), "%s", tab2 + 1);
+                    }
+                }
+                if (mcp_hard_blocked(ren_from[0] ? ren_from : ".", whyc, sizeof(whyc)) ||
+                    mcp_hard_blocked(ren_to[0] ? ren_to : ".", whyc, sizeof(whyc))){
+                    char body[384];
+                    snprintf(body, sizeof(body),
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n%s\n", whyc);
+                    send_str(fd, body);
+                    return;
+                }
+                if (mcpui_get_mode() != MCP_RW_FREE){
+                    send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                 "Connection: close\r\n\r\n"
+                                 "AI 权限非「自由写入」：重命名/移动已锁定。按 Y 切换模式或走 MCP（带确认）。\n");
+                    return;
+                }
                 if (cfg_read_only){
                     send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
                                  "Connection: close\r\n\r\nRead-only mode.\n");
@@ -601,13 +655,15 @@ static void handle_client(int fd){
             }
 
             if (strcmp(verb, "MCPST") == 0){
-                // mode \t pending-state \t token \t display
-                char body[384];
-                int bl = snprintf(body, sizeof(body), "%d\t%d\t%s\t%s\n",
+                // mode \t mcp-state \t mcp-token \t mcp-display \t http-state \t http-display
+                char body[512];
+                int bl = snprintf(body, sizeof(body), "%d\t%d\t%s\t%s\t%d\t%s\n",
                                   mcpui_get_mode(),
                                   mcpui_pending_state(),
                                   mcpui_pending_token(),
-                                  mcpui_pending_display());
+                                  mcpui_pending_display(),
+                                  mcpui_http_pending_state(),
+                                  mcpui_http_pending_display());
                 char hdr[256];
                 int hl = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\n"
@@ -669,6 +725,8 @@ static void handle_client(int fd){
         // X-Upload-Dir (the folder it is showing, relative to the root);
         // scripts may omit it and get cfg_upload_dir instead.
         char dest_base[512];
+        char orig_dest_rel[512] = "";   // requested destination, relative to root
+        int queue_upload = 0;           // 1 = stage into .nxu_pending, confirm on screen
         {
             char upload_dir[256] = {0};
             int has_dir = (copy_header_value(headers, "X-Upload-Dir", upload_dir,
@@ -686,8 +744,36 @@ static void handle_client(int fd){
                                  "Connection: close\r\n\r\nCannot create destination folder.\n");
                     return;
                 }
+                snprintf(orig_dest_rel, sizeof(orig_dest_rel), "%s", upload_dir);
             } else {
                 snprintf(dest_base, sizeof(dest_base), "%s", cfg_upload_dir);
+                const char *cu = cfg_upload_dir;
+                if (strstr(cu, "sdmc:/") == cu) cu += 6;
+                snprintf(orig_dest_rel, sizeof(orig_dest_rel), "%s", cu);
+            }
+            while (orig_dest_rel[strlen(orig_dest_rel)-1] == '/')
+                orig_dest_rel[strlen(orig_dest_rel)-1] = 0;
+        }
+
+        // Hard protections apply to browser/script uploads too.
+        {
+            char why3[192];
+            const char *guard_rel = orig_dest_rel[0] ? orig_dest_rel : ".";
+            if (mcp_hard_blocked(guard_rel, why3, sizeof(why3))){
+                drain_body(fd, clen - (long long)body_already);
+                char body[384];
+                snprintf(body, sizeof(body),
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    "Connection: close\r\n\r\n%s\n", why3);
+                send_str(fd, body);
+                return;
+            }
+            if (mcpui_get_mode() == MCP_RW_ASK){
+                // Stage the upload and let the user confirm on the screen,
+                // so AI agents cannot bypass the confirmation via raw HTTP.
+                queue_upload = 1;
+                make_dirs("switch/.nxu_pending");
+                snprintf(dest_base, sizeof(dest_base), "%sswitch/.nxu_pending", cfg_root);
             }
         }
 
@@ -790,6 +876,54 @@ static void handle_client(int fd){
         // Parsed to completion. Report the tally, listing any files that did
         // not land, and pick the status from how many actually saved.
         {
+            // In ASK mode the files just landed in the staging folder; queue
+            // them for on-screen confirmation instead of reporting success.
+            if (queue_upload && success && mp.files_saved > 0){
+                char pairs[2048];
+                int po = 0;
+                pairs[po++] = '['; pairs[po] = 0;
+                int logged2 = mp.files_attempted < MAX_PART_LOG
+                            ? mp.files_attempted : MAX_PART_LOG;
+                for (int i = 0; i < logged2; i++){
+                    if (!mp.parts[i].ok) continue;
+                    // strip characters that would break the JSON encoding
+                    char safe[MAX_PART_NAME];
+                    size_t si = 0;
+                    for (const char *q = mp.parts[i].name; *q && si < sizeof(safe)-1; q++)
+                        safe[si++] = (*q == '"' || *q == '\\') ? '_' : *q;
+                    safe[si] = 0;
+                    int n = snprintf(pairs + po, sizeof(pairs) - po,
+                        "%s{\"tmp\":\"switch/.nxu_pending/%s\",\"dest\":\"%.240s/%s\"}",
+                        po > 1 ? "," : "", safe, orig_dest_rel, safe);
+                    if (n > 0 && po + n < (int)sizeof(pairs) - 2) po += n;
+                }
+                snprintf(pairs + po, sizeof(pairs) - po, "]");
+
+                char desc[320];
+                snprintf(desc, sizeof(desc), "网页上传 %d 个文件 → %s",
+                         mp.files_saved, orig_dest_rel[0] ? orig_dest_rel : "/");
+                char token[40];
+                if (mcpui_http_pending_create(desc, pairs, token, sizeof(token)) != 0){
+                    // confirmation slot busy: destroy the staged copies so
+                    // nothing lands without an explicit approval
+                    for (int i = 0; i < logged2; i++){
+                        if (!mp.parts[i].ok) continue;
+                        char tmp_rel[320];
+                        snprintf(tmp_rel, sizeof(tmp_rel), "switch/.nxu_pending/%s",
+                                 mp.parts[i].name);
+                        delete_path(tmp_rel);
+                    }
+                    drain_body(fd, clen - processed);
+                    send_str(fd, "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                                 "Connection: close\r\n\r\n确认队列正忙，请稍后重试。\n");
+                    return;
+                }
+                send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                             "Connection: close\r\n\r\n"
+                             "已暂存：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n");
+                return;
+            }
+
             char body[4096];
             int bl = 0;
             #define APPEND(...) do { \
@@ -833,6 +967,171 @@ static void handle_client(int fd){
                 mp.files_saved > 0 ? "200 OK" : "400 Bad Request", bl);
             send_all(fd, hdr, (size_t)hl);
             send_all(fd, body, (size_t)bl);
+        }
+        return;
+    }
+
+    // PUT /files?path=<rel> — streaming binary upload for scripts and AI
+    // agents. Any size works (bytes go straight to disk). The same AI
+    // write gate as the MCP tools applies: FREE writes directly, ASK
+    // stages the file for on-screen confirmation, RO refuses.
+    if (strcmp(method, "PUT") == 0){
+        if (strncmp(path, "/files?", 7) != 0){
+            send_str(fd, "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                         "Connection: close\r\n\r\nuse PUT /files?path=<relative path>\n");
+            return;
+        }
+        char rel[512];
+        snprintf(rel, sizeof(rel), "%s", path + 7);
+        if (strncmp(rel, "path=", 5) != 0){
+            send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                         "Connection: close\r\n\r\nmissing path=\n");
+            return;
+        }
+        memmove(rel, rel + 5, strlen(rel + 5) + 1);
+        url_decode(rel);
+        if (!mcp_safe_rel(rel)){
+            send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                         "Connection: close\r\n\r\n路径不合法或越界 (path escapes root)\n");
+            return;
+        }
+        char why[192];
+        if (mcp_hard_blocked(rel, why, sizeof(why))){
+            drain_body(fd, 0);
+            char body[256];
+            snprintf(body, sizeof(body), "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                     "Connection: close\r\n\r\n%s\n", why);
+            send_str(fd, body);
+            return;
+        }
+        int mode = mcpui_get_mode();
+        if (mode == MCP_RW_RO){
+            drain_body(fd, 0);
+            send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                         "Connection: close\r\n\r\nAI 权限为只读模式：写入已锁定，按 Y 切换模式后再试。\n");
+            return;
+        }
+        int queue = (mode == MCP_RW_ASK);
+
+        char clen_s[32];
+        if (copy_header_value(headers, "Content-Length", clen_s, sizeof(clen_s)) != 0){
+            send_str(fd, "HTTP/1.1 411 Length Required\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        long long clen = atoll(clen_s);
+        if (clen <= 0 || clen > MAX_UPLOAD_BYTES){
+            drain_body(fd, 0);
+            send_str(fd, "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        {
+            long long freeb = storage_free_bytes();
+            if (freeb >= 0 && clen > freeb){
+                drain_body(fd, 0);
+                send_str(fd, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\n"
+                             "Connection: close\r\n\r\nNot enough space on the SD card.\n");
+                return;
+            }
+        }
+        {
+            const char *e = find_header(headers, "Expect");
+            if (e && strncasecmp(e, "100-continue", 12) == 0)
+                send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+        }
+
+        // Decide where the bytes land.
+        char target_rel[600];
+        const char *base = strrchr(rel, '/');
+        base = base ? base + 1 : rel;
+        if (queue){
+            make_dirs("switch/.nxu_pending");
+            const char *base = strrchr(rel, '/');
+            base = base ? base + 1 : rel;
+            snprintf(target_rel, sizeof(target_rel), "switch/.nxu_pending/%08x_%s",
+                     (unsigned)(armGetSystemTick() & 0xffffffffu), base);
+        } else {
+            snprintf(target_rel, sizeof(target_rel), "%s", rel);
+        }
+        char full[768];
+        if (resolve_path(target_rel, full, sizeof(full)) != 0){
+            drain_body(fd, clen);
+            send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                         "Connection: close\r\n\r\ninvalid path\n");
+            return;
+        }
+
+        char *body_buf = malloc(READ_CHUNK);
+        if (!body_buf){
+            drain_body(fd, clen);
+            send_str(fd, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        FILE *f = fopen(full, "wb");
+        if (!f){
+            free(body_buf);
+            drain_body(fd, clen);
+            send_str(fd, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n"
+                         "Connection: close\r\n\r\ncannot create file\n");
+            return;
+        }
+        snprintf(g.current_name, sizeof(g.current_name), "%.50s", base);
+        g.bytes_expected = (long)clen;
+        g.bytes_received = 0;
+        g.uploading = 1;
+        g.speed_bps = 0;
+
+        size_t already = got - (size_t)(hdr_end + 4 - req);
+        if (already > (size_t)clen) already = (size_t)clen;
+        long long written = 0;
+        int aborted = 0;
+        if (already > 0){
+            size_t n = fwrite(hdr_end + 4, 1, already, f);
+            written += n;
+            g.bytes_received = (long)written;
+            if (n != already) aborted = 1;
+        }
+        while (!aborted && written < clen){
+            size_t want = (clen - written) < READ_CHUNK ? (size_t)(clen - written) : READ_CHUNK;
+            ssize_t n = recv(fd, body_buf, want, 0);
+            if (n <= 0){ aborted = 1; break; }
+            if (fwrite(body_buf, 1, (size_t)n, f) != (size_t)n){ aborted = 1; break; }
+            written += n;
+            g.bytes_received = (long)written;
+        }
+        fclose(f);
+        free(body_buf);
+        g.uploading = 0;
+
+        if (aborted){
+            remove(full);
+            return;
+        }
+
+        if (queue){
+            char pairs[1024];
+            snprintf(pairs, sizeof(pairs),
+                     "[{\"tmp\":\"%.300s\",\"dest\":\"%.300s\"}]", target_rel, rel);
+            char desc[288];
+            snprintf(desc, sizeof(desc), "上传 %s", rel);
+            char token[40];
+            if (mcpui_http_pending_create(desc, pairs, token, sizeof(token)) != 0){
+                remove(full);
+                send_str(fd, "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                             "Connection: close\r\n\r\n确认队列正忙，请稍后重试。\n");
+                return;
+            }
+            send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                         "Connection: close\r\n\r\n"
+                         "已暂存：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n");
+        } else {
+            char body[128];
+            snprintf(body, sizeof(body), "written %lld bytes\n", written);
+            char hdr[256];
+            int hl = snprintf(hdr, sizeof(hdr),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n\r\n", (int)strlen(body));
+            send_all(fd, hdr, (size_t)hl);
+            send_all(fd, body, strlen(body));
         }
         return;
     }
@@ -887,7 +1186,8 @@ void server_thread(void *arg){
 
     while (!g.stop_requested){
         // Resolve approve/deny requests made from the console's main loop
-        // (the user pressed A/X on a pending AI write).
+        // (the user pressed A/X on a pending AI write), then run the
+        // staged-upload executor (approved moves, deny/expiry cleanup).
         if (g.mcp_approve_req){
             mcpui_approve(NULL);
             g.mcp_approve_req = 0;
@@ -896,6 +1196,7 @@ void server_thread(void *arg){
             mcpui_deny(NULL);
             g.mcp_deny_req = 0;
         }
+        mcpui_http_tick();
 
         fd_set rf;
         FD_ZERO(&rf);

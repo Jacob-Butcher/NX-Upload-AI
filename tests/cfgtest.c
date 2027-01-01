@@ -7,7 +7,7 @@
 int main(void){
     system("rm -rf sdmc: && mkdir -p 'sdmc:/switch'");
     FILE *f = fopen("sdmc:/switch/nxuploader.cfg", "w");
-    fputs("# test config\nport=9000\nroot=sdmc:/switch\nupload_dir=sdmc:/incoming\nread_only=1\nallow_delete=0\nauth_user=me\nauth_pass=secret\nmcp_enable=0\nmcp_token=mytoken\n", f);
+    fputs("# test config\nport=9000\nroot=sdmc:/switch\nupload_dir=sdmc:/incoming\nread_only=1\nallow_delete=0\nauth_user=me\nauth_pass=secret\nmcp_enable=0\nmcp_token=mytoken\nmcp_mode=0\n", f);
     fclose(f);
 
     int failures = 0;
@@ -21,6 +21,8 @@ int main(void){
     CHECK(strcmp(cfg_auth_header, "Basic bWU6c2VjcmV0") == 0, "auth header base64 correct");
     CHECK(cfg_mcp_enable == 0, "mcp_enable parsed");
     CHECK(strcmp(cfg_mcp_token, "mytoken") == 0, "mcp_token parsed");
+    CHECK(cfg_mcp_mode == 0, "mcp_mode parsed");
+    CHECK(cfg_mcp_read_only == 0, "mcp_read_only default (not in config)");
 
     system("rm -rf sdmc:");
     printf("\n%s (%d failures)\n", failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED", failures);
