@@ -507,6 +507,8 @@ NX Uploader
 <script>
 let xhr = null;
 let pickedFiles = null;
+let uploadInFlight = false;
+let progTimer = null;
 const form=document.getElementById('uploadForm');
 const fileInput=document.getElementById('file');
 const drop=document.getElementById('drop');
@@ -675,6 +677,7 @@ form.addEventListener('submit', async function(e){
   const label = count === 1 ? files[0].name : (count + ' files');
 
   upload.disabled=true;
+  uploadInFlight = true;
   progressWrap.style.display='block';
   bar.style.width='0%';
   percent.textContent='0%';
@@ -682,19 +685,54 @@ form.addEventListener('submit', async function(e){
   status.textContent = 'Sending ' + label + ' to the Switch...';
   status.className='';
 
+  // Browsers may not fire upload progress events at all for small files, or
+  // the bar can sit at 100% while the Switch is still writing to its SD
+  // card. Keep a ticking timer on screen so the user can always tell the
+  // upload is alive (and how long it has been running).
+  const startedAt = Date.now();
+  let sentPct = 0;
+  clearInterval(progTimer);
+  progTimer = setInterval(function(){
+    if (!xhr || xhr.readyState === 4) return;
+    const secs = ((Date.now() - startedAt) / 1000).toFixed(1);
+    if (sentPct > 0 && sentPct < 100)
+      progressLabel.textContent = '上传中 ' + sentPct + '% · 已用 ' + secs + ' s';
+    else if (sentPct >= 100)
+      progressLabel.textContent = '数据已发送，Switch 正在写入… 已用 ' + secs + ' s';
+    else
+      progressLabel.textContent = '正在连接 Switch… 已用 ' + secs + ' s';
+  }, 400);
+
   xhr = new XMLHttpRequest();
   cancel.style.display='block';
   const data=new FormData();
   for (const f of files) data.append('file', f, f.webkitRelativePath || f.name);
 
   xhr.upload.addEventListener('progress',function(e){
-    if(e.lengthComputable){
-      const p=Math.round((e.loaded/e.total)*100);
+    if(e.lengthComputable && e.total > 0){
+      const p=Math.min(100, Math.round((e.loaded/e.total)*100));
+      sentPct = p;
       bar.style.width=p+'%';
       percent.textContent=p+'%';
-      progressLabel.textContent='Uploading... '+formatBytes(e.loaded)+' / '+formatBytes(e.total);
+      progressLabel.textContent='上传中... '+formatBytes(e.loaded)+' / '+formatBytes(e.total);
     }
   });
+  xhr.upload.addEventListener('load',function(){
+    sentPct = 100;
+    bar.style.width='100%';
+    percent.textContent='100%';
+    progressLabel.textContent='数据已发送，Switch 正在写入…';
+  });
+
+  const finishUpload = function(){
+    clearInterval(progTimer);
+    progTimer = null;
+    uploadInFlight = false;
+    upload.disabled=false;
+    xhr = null;
+    cancel.style.display='none';
+    aiPoll();
+  };
 
   xhr.addEventListener('load',function(){
     if(xhr.status>=200&&xhr.status<300){
@@ -708,7 +746,6 @@ form.addEventListener('submit', async function(e){
         progressLabel.textContent='已暂存，等待确认';
         status.textContent = msg;
         status.className='';
-        aiPoll();
       } else {
         progressLabel.textContent='Upload complete';
         status.textContent = msg || 'Upload complete.';
@@ -721,27 +758,21 @@ form.addEventListener('submit', async function(e){
       status.textContent = msg || ('Server returned HTTP '+xhr.status);
       status.className='error';
     }
-    upload.disabled=false;
-    xhr = null;
-    cancel.style.display='none';
+    finishUpload();
   });
 
   xhr.addEventListener('error',function(){
     progressLabel.textContent='Connection error';
     status.textContent='Could not connect to the Switch.';
     status.className='error';
-    upload.disabled=false;
-    xhr = null;
-    cancel.style.display='none';
+    finishUpload();
   });
 
   xhr.addEventListener('abort',function(){
     progressLabel.textContent='Cancelled';
     status.textContent='Upload cancelled.';
     status.className='error';
-    upload.disabled=false;
-    xhr = null;
-    cancel.style.display='none';
+    finishUpload();
   });
 
   xhr.open('POST',window.location.href,true);
@@ -957,31 +988,48 @@ async function aiCmd(cmd){
 
 let aiPollBusy = false;
 let aiLastHState = 0;
+
+// The Switch serves one request at a time. Without a timeout a status poll
+// (or an Allow click) queued behind a long upload would hang forever and
+// keep holding a browser connection; abort it after a few seconds instead.
+async function aiFetch(body, ms){
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms || 5000);
+  try {
+    return await fetch(window.location.href, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body,
+      signal: ctl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function aiPoll(){
-    if (aiPollBusy) return;
+    if (aiPollBusy || uploadInFlight) return;
     aiPollBusy = true;
     try {
-        const res = await fetch(window.location.href, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: 'MCPST',
-        });
+        const res = await aiFetch('MCPST', 4000);
         if (res.ok){
-            const [mode, state, , display, hstate, hdisplay] = (await res.text()).trim().split('\t');
+            const p = (await res.text()).trim().split('\t');
+            const [mode, state, , display, hstate, hdisplay, mRemain, hRemain, primary] = p;
             aiModeBtn.textContent = 'AI write: ' + (AI_MODE_NAMES[+mode] || mode);
-            if (+state === 1){
+            const prim = +(primary || 0) || ((+state === 1) ? 1 : ((+hstate === 1) ? 2 : 0));
+            if (prim === 1){
                 aiPendingBox.style.display = '';
-                aiPendText.textContent = 'AI 请求: ' + display;
-            } else if (+hstate === 1){
+                aiPendText.textContent = 'AI 请求: ' + display + '（' + (mRemain || '?') + ' 秒后过期）';
+            } else if (prim === 2){
                 aiPendingBox.style.display = '';
-                aiPendText.textContent = '上传待确认: ' + hdisplay;
+                aiPendText.textContent = '上传待确认: ' + hdisplay + '（' + (hRemain || '?') + ' 秒后过期）';
             } else {
                 aiPendingBox.style.display = 'none';
             }
             // A staged upload just got approved / denied / expired on the
             // Switch: reload the listing so the landed file shows up.
             const hs = +hstate || 0;
-            if (aiLastHState === 1 && hs === 0 && fm.loaded) fm.load(fm.cwd);
+            if (aiLastHState === 1 && hs !== 1 && fm.loaded) fm.load(fm.cwd);
             aiLastHState = hs;
         }
     } catch (e){ /* server busy with a transfer; retry later */ }
@@ -989,18 +1037,20 @@ async function aiPoll(){
 }
 aiModeBtn.addEventListener('click', async function(){
     try {
-        const res = await fetch(window.location.href, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: 'MCPST',
-        });
+        const res = await aiFetch('MCPST', 4000);
         const cur = +(await res.text()).trim().split('\t')[0];
         await aiCmd('MCPRW ' + ((cur + 1) % 3));
         aiPoll();
     } catch (e){ /* ignore */ }
 });
-document.getElementById('aiAllow').addEventListener('click', () => aiCmd('MCPAPP').then(aiPoll));
-document.getElementById('aiDeny').addEventListener('click', () => aiCmd('MCPDEN').then(aiPoll));
+document.getElementById('aiAllow').addEventListener('click', function(){
+    aiPendText.textContent = '正在确认…';
+    aiCmd('MCPAPP').then(aiPoll, aiPoll);
+});
+document.getElementById('aiDeny').addEventListener('click', function(){
+    aiPendText.textContent = '正在拒绝…';
+    aiCmd('MCPDEN').then(aiPoll, aiPoll);
+});
 aiPoll();
 setInterval(aiPoll, 2000);
 </script>

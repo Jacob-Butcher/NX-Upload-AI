@@ -656,15 +656,19 @@ static void handle_client(int fd){
             }
 
             if (strcmp(verb, "MCPST") == 0){
-                // mode \t mcp-state \t mcp-token \t mcp-display \t http-state \t http-display
-                char body[512];
-                int bl = snprintf(body, sizeof(body), "%d\t%d\t%s\t%s\t%d\t%s\n",
+                // mode, mcp-state, mcp-token, mcp-display, http-state,
+                // http-display, mcp-remaining, http-remaining, primary
+                char body[640];
+                int bl = snprintf(body, sizeof(body), "%d\t%d\t%s\t%s\t%d\t%s\t%d\t%d\t%d\n",
                                   mcpui_get_mode(),
                                   mcpui_pending_state(),
                                   mcpui_pending_token(),
                                   mcpui_pending_display(),
                                   mcpui_http_pending_state(),
-                                  mcpui_http_pending_display());
+                                  mcpui_http_pending_display(),
+                                  mcpui_pending_remaining(),
+                                  mcpui_http_pending_remaining(),
+                                  mcpui_pending_primary());
                 char hdr[256];
                 int hl = snprintf(hdr, sizeof(hdr),
                     "HTTP/1.1 200 OK\r\n"
@@ -930,16 +934,25 @@ static void handle_client(int fd){
                     }
                     drain_body(fd, clen - processed);
                     if (stage_rel[0]) delete_path(stage_rel);
-                    send_str(fd, "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                                 "Connection: close\r\n\r\n确认队列正忙，请稍后重试。\n");
+                    char busy[192];
+                    snprintf(busy, sizeof(busy),
+                        "已有待确认的写入或上传（剩余约 %d 秒）：请先在 Switch 屏幕按 A 允许或 X 拒绝，"
+                        "不要重复上传。\n",
+                        mcpui_pending_remaining() > 0 ? mcpui_pending_remaining()
+                                                      : mcpui_http_pending_remaining());
+                    char hdrb[320];
+                    int hb = snprintf(hdrb, sizeof(hdrb),
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                        "Connection: close\r\n\r\n%s", busy);
+                    send_all(fd, hdrb, (size_t)hb);
                     return;
                 }
                 // Tell the browser about every file that did not make it
                 // into staging as well (e.g. Chinese names rejected).
                 char note[1024];
                 int nl = snprintf(note, sizeof(note),
-                    "已暂存 %d 个文件：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n",
-                    mp.files_saved);
+                    "已暂存 %d 个文件：请在 Switch 屏幕按 A 允许或 X 拒绝（%d 秒内有效）。\n",
+                    mp.files_saved, MCP_PENDING_TTL);
                 if (mp.files_attempted > mp.files_saved){
                     for (int i = 0; i < logged2 && nl < (int)sizeof(note) - 160; i++){
                         if (mp.parts[i].ok) continue;
@@ -955,7 +968,7 @@ static void handle_client(int fd){
                 }
                 char resp[1400];
                 int rl = snprintf(resp, sizeof(resp),
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    "HTTP/1.1 202 Accepted\r\nContent-Type: text/plain; charset=utf-8\r\n"
                     "Connection: close\r\n\r\n%s", note);
                 send_all(fd, resp, (size_t)rl);
                 return;
@@ -1178,13 +1191,24 @@ static void handle_client(int fd){
             char token[40];
             if (mcpui_http_pending_create(desc, pairs, token, sizeof(token)) != 0){
                 remove(full);
-                send_str(fd, "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                             "Connection: close\r\n\r\n确认队列正忙，请稍后重试。\n");
+                char busy[320];
+                snprintf(busy, sizeof(busy),
+                    "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    "Connection: close\r\n\r\n"
+                    "已有待确认的写入或上传（剩余约 %d 秒）：请先在 Switch 屏幕按 A 允许或 X 拒绝，"
+                    "不要重复上传。\n",
+                    mcpui_pending_remaining() > 0 ? mcpui_pending_remaining()
+                                                  : mcpui_http_pending_remaining());
+                send_str(fd, busy);
                 return;
             }
-            send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                         "Connection: close\r\n\r\n"
-                         "已暂存：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n");
+            char okmsg[256];
+            snprintf(okmsg, sizeof(okmsg),
+                "HTTP/1.1 202 Accepted\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                "Connection: close\r\n\r\n"
+                "已暂存：请在 Switch 屏幕按 A 允许或 X 拒绝（%d 秒内有效）。"
+                "不要重复上传，等待确认即可。\n", MCP_PENDING_TTL);
+            send_str(fd, okmsg);
         } else {
             char body[128];
             snprintf(body, sizeof(body), "written %lld bytes\n", written);
@@ -1259,6 +1283,14 @@ void server_thread(void *arg){
             g.mcp_deny_req = 0;
         }
         mcpui_http_tick();
+        if (mcpui_pending_state() == 2){
+            // The user just pressed A / Allow: run the queued MCP write now
+            // and cache its result, instead of waiting for the agent to poll
+            // check_write again.
+            McpContext actx = nxu_mcp_context();
+            actx.mcp_enabled = cfg_mcp_enable;
+            mcpui_pending_tick(&actx);
+        }
 
         fd_set rf;
         FD_ZERO(&rf);

@@ -497,8 +497,8 @@ int mcp_http_gate(const char *rel, char *reason, size_t rsz){
     }
     if (mode == MCP_RW_ASK){
         snprintf(reason, rsz,
-                 "已暂存待确认：请在 Switch 屏幕上按 A 允许或 X 拒绝（120 秒内有效）。"
-                 "(staged for confirmation)");
+                 "已暂存待确认：请在 Switch 屏幕上按 A 允许或 X 拒绝（%d 秒内有效）。"
+                 "(staged for confirmation)", MCP_PENDING_TTL);
         return 1;
     }
     return 0;
@@ -508,16 +508,19 @@ int mcp_http_gate(const char *rel, char *reason, size_t rsz){
 /* AI write gate: FREE / ASK / RO with a one-slot confirmation queue   */
 /* ------------------------------------------------------------------ */
 
-#define PENDING_TTL 120   // seconds an unapproved write stays queued
+#define PENDING_TTL MCP_PENDING_TTL   // seconds an unapproved write stays queued
 
 static volatile int s_rw_mode = -1;  // -1 = not yet initialized from config
 static char  *s_pend_args = NULL; // queued arguments JSON
 static char   s_pend_tool[64];
 static char   s_pend_token[40];
 static char   s_pend_disp[240];
-static volatile int s_pend_state = 0; // 0 none, 1 waiting, 2 approved, 3 denied
+static volatile int s_pend_state = 0; // 0 none, 1 waiting, 2 approved, 3 denied, 4 executed
 static unsigned s_pend_seq = 0;
 static time_t s_pend_time  = 0;
+static char  *s_pend_result = NULL;   // cached response of an executed write
+static unsigned s_order = 0;          // global arrival order of pending ops
+static unsigned s_pend_order = 0;
 
 static int effective_mode(void){
     if (s_rw_mode < 0)
@@ -528,9 +531,36 @@ static int effective_mode(void){
 static void mcpui_clear(void){
     free(s_pend_args);
     s_pend_args = NULL;
+    free(s_pend_result);
+    s_pend_result = NULL;
     s_pend_state = 0;
     s_pend_disp[0] = 0;
     s_pend_token[0] = 0;
+}
+
+// Returns the text of an executed queued write under the caller's JSON-RPC
+// id, then releases the cached result.
+static void emit_pend_result(const char *root, OutBuf *o){
+    if (s_pend_result){
+        const char *frag = strstr(s_pend_result, ",\"result\":");
+        if (!frag) frag = strstr(s_pend_result, ",\"error\":");
+        if (frag){
+            ob_puts(o, "{\"jsonrpc\":\"2.0\",\"id\":");
+            j_copy_id(root, o);
+            ob_puts(o, frag);   // includes the closing braces
+        } else {
+            reply_text(root, o, "queued operation finished", 0);
+        }
+    } else {
+        reply_text(root, o, "queued operation finished", 0);
+    }
+    mcpui_clear();
+}
+
+int mcpui_pending_remaining(void){
+    if (s_pend_state != 1) return 0;
+    long long left = (long long)PENDING_TTL - (long long)(time(NULL) - s_pend_time);
+    return left > 0 ? (int)left : 0;
 }
 
 // 0 = proceed, 1 = queued for confirmation (reply written), 2 = refused.
@@ -545,10 +575,40 @@ static int mcp_gate(OutBuf *o, const char *root, const char *tool,
         return 2;
     }
     if (mode == MCP_RW_ASK){
+        // A retry of the exact same call must never dead-end on "busy":
+        // while waiting -> same token; once approved -> run it now;
+        // already executed -> return the cached result.
+        if ((s_pend_state == 1 || s_pend_state == 2 || s_pend_state == 4) &&
+            s_pend_args && strcmp(s_pend_tool, tool) == 0 &&
+            strcmp(s_pend_args, args ? args : "{}") == 0){
+            if (s_pend_state == 1){
+                char buf[400];
+                snprintf(buf, sizeof(buf),
+                    "{\"requires_confirmation\":true,\"token\":\"%s\",\"tool\":\"%s\","
+                    "\"state\":\"waiting\",\"remaining_seconds\":%d,"
+                    "\"message\":\"This exact request is already queued. Approve it on the "
+                    "Switch screen (A) or the web page; do NOT resend. Poll check_write with "
+                    "this token for the result (expires in %d seconds).\"}",
+                    s_pend_token, tool, mcpui_pending_remaining(), MCP_PENDING_TTL);
+                reply_text(root, o, buf, 0);
+                return 1;
+            }
+            if (s_pend_state == 2){
+                // Approved while the tick did not run yet: execute directly.
+                mcpui_clear();
+                return 0;
+            }
+            emit_pend_result(root, o);
+            return 2;
+        }
+        // Finished (4) or previously denied (3) slots are reusable.
+        if (s_pend_state == 3 || s_pend_state == 4) mcpui_clear();
         if (s_pend_state != 0){
-            reply_text(root, o,
-                       "another write is awaiting confirmation; approve or deny it first, "
-                       "then retry (or poll check_write)", 1);
+            char msg[240];
+            snprintf(msg, sizeof(msg),
+                "another write is awaiting confirmation (remaining %d s); approve or deny it "
+                "on the Switch screen first, then retry", mcpui_pending_remaining());
+            reply_text(root, o, msg, 1);
             return 2;
         }
         s_pend_seq++;
@@ -561,13 +621,16 @@ static int mcp_gate(OutBuf *o, const char *root, const char *tool,
                  path[0] ? path : "(no path)");
         s_pend_state = 1;
         s_pend_time = time(NULL);
-        char buf[320];
+        s_pend_order = ++s_order;
+        char buf[400];
         snprintf(buf, sizeof(buf),
                  "{\"requires_confirmation\":true,\"token\":\"%s\",\"tool\":\"%s\","
+                 "\"remaining_seconds\":%d,"
                  "\"message\":\"Queued. The user must approve it on the Switch screen "
-                 "(A) or web page; poll check_write with this token to execute once "
-                 "approved, or the request expires after %d seconds.\"}",
-                 s_pend_token, tool, PENDING_TTL);
+                 "(A) or web page; the result is ready after approval via check_write with "
+                 "this token (it also runs immediately on approval). Expires after %d seconds. "
+                 "Do not resend the request while waiting.\"}",
+                 s_pend_token, tool, PENDING_TTL, PENDING_TTL);
         reply_text(root, o, buf, 0);
         return 1;
     }
@@ -582,6 +645,7 @@ static char   s_http_disp[240];
 static volatile int s_http_state = 0; // 0 none, 1 waiting, 2 approved, 3 denied
 static unsigned s_http_seq = 0;
 static time_t s_http_time = 0;
+static unsigned s_http_order = 0;
 
 int mcpui_get_mode(void){ return effective_mode(); }
 
@@ -598,28 +662,50 @@ const char *mcpui_pending_display(void){
 const char *mcpui_pending_token(void){ return s_pend_token; }
 
 void mcpui_approve(const char *token){
-    if (s_pend_state == 1 &&
-        (!token || !token[0] || strcmp(token, s_pend_token) == 0))
-        s_pend_state = 2;
-    // staged HTTP uploads resolve on the same A/X press
-    if (s_http_state == 1 &&
-        (!token || !token[0] || strcmp(token, s_http_token) == 0))
-        s_http_state = 2;
+    if (token && token[0]){
+        if (s_pend_state == 1 && strcmp(token, s_pend_token) == 0)
+            s_pend_state = 2;
+        if (s_http_state == 1 && strcmp(token, s_http_token) == 0)
+            s_http_state = 2;
+        return;
+    }
+    // A / Allow without a token: only the card that is actually on screen.
+    int prim = mcpui_pending_primary();
+    if (prim == 1)      s_pend_state = 2;
+    else if (prim == 2) s_http_state = 2;
 }
 
 void mcpui_deny(const char *token){
-    if ((s_pend_state == 1 || s_pend_state == 2) &&
-        (!token || !token[0] || strcmp(token, s_pend_token) == 0))
-        s_pend_state = 3;
-    // staged HTTP uploads resolve on the same A/X press
-    if ((s_http_state == 1) &&
-        (!token || !token[0] || strcmp(token, s_http_token) == 0))
-        s_http_state = 3;
+    if (token && token[0]){
+        if ((s_pend_state == 1 || s_pend_state == 2) &&
+            strcmp(token, s_pend_token) == 0)
+            s_pend_state = 3;
+        if (s_http_state == 1 && strcmp(token, s_http_token) == 0)
+            s_http_state = 3;
+        return;
+    }
+    int prim = mcpui_pending_primary();
+    if (prim == 1)      s_pend_state = 3;
+    else if (prim == 2) s_http_state = 3;
 }
 
 /* ------------------------------------------------------------------ */
 /* HTTP staged-upload: queue + executor                               */
 /* ------------------------------------------------------------------ */
+
+int mcpui_http_pending_remaining(void){
+    if (s_http_state != 1) return 0;
+    long long left = (long long)PENDING_TTL - (long long)(time(NULL) - s_http_time);
+    return left > 0 ? (int)left : 0;
+}
+
+int mcpui_pending_primary(void){
+    int m = (s_pend_state == 1), h = (s_http_state == 1);
+    if (m && h) return (s_pend_order <= s_http_order) ? 1 : 2;
+    if (m) return 1;
+    if (h) return 2;
+    return 0;
+}
 
 int mcpui_http_pending_create(const char *desc, const char *pairs_json,
                               char *token_out, size_t token_sz){
@@ -632,6 +718,7 @@ int mcpui_http_pending_create(const char *desc, const char *pairs_json,
     snprintf(s_http_disp, sizeof(s_http_disp), "%s", desc);
     s_http_state = 1;
     s_http_time = time(NULL);
+    s_http_order = ++s_order;
     if (token_out && token_sz) snprintf(token_out, token_sz, "%s", s_http_token);
     return 0;
 }
@@ -1223,6 +1310,29 @@ static void execute_write_tool(const char *root, const char *tool,
     else reply_text(root, o, "queued tool no longer exists", 1);
 }
 
+// Runs an approved write as soon as the user presses A / Allow, caching the
+// tool response so check_write (or an identical retried call) returns it.
+void mcpui_pending_tick(McpContext *ctx){
+    if (s_pend_state != 2) return;
+    char *buf = malloc(MCP_MAX_RESPONSE);
+    if (!buf) return;
+    OutBuf o;
+    ob_init(&o, buf, MCP_MAX_RESPONSE);
+    char tooln[64];
+    snprintf(tooln, sizeof(tooln), "%s", s_pend_tool);
+    // keep s_pend_args so an identical retried call can be recognised
+    char *queued = strdup(s_pend_args ? s_pend_args : "{}");
+    if (!queued){ free(buf); return; }
+    s_pend_state = 0;   // avoid re-entering the gate while executing
+    execute_write_tool("{\"jsonrpc\":\"2.0\",\"id\":0}", tooln,
+                       queued, &o, ctx);
+    free(queued);
+    free(s_pend_result);
+    s_pend_result = buf;
+    s_pend_state = 4;
+    s_pend_time = time(NULL);
+}
+
 // Polls (and, once approved, executes) a queued write confirmation.
 static void tool_check_write(const char *root, const char *args, OutBuf *o,
                              McpContext *ctx){
@@ -1235,15 +1345,23 @@ static void tool_check_write(const char *root, const char *args, OutBuf *o,
         reply_text(root, o, "unknown or expired token", 1);
         return;
     }
+    if (s_pend_state == 4){
+        // already executed right after approval; hand back the cached result
+        emit_pend_result(root, o);
+        return;
+    }
     if (s_pend_state == 1){
         if (time(NULL) - s_pend_time > PENDING_TTL){
             mcpui_clear();
             reply_text(root, o, "{\"state\":\"expired\"}", 1);
             return;
         }
-        reply_text(root, o,
-                   "{\"state\":\"waiting\",\"message\":\"The user has not decided yet; "
-                   "poll again in a few seconds.\"}", 0);
+        char waitmsg[220];
+        snprintf(waitmsg, sizeof(waitmsg),
+                 "{\"state\":\"waiting\",\"remaining_seconds\":%d,"
+                 "\"message\":\"The user has not decided yet; poll again in a few seconds.\"}",
+                 mcpui_pending_remaining());
+        reply_text(root, o, waitmsg, 0);
         return;
     }
     if (s_pend_state == 3){

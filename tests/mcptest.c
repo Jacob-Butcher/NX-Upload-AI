@@ -230,6 +230,100 @@ int main(void){
                "\"content\":\"ok now\"}}}", &ctx) == 200
           && strstr(out, "wrote"), "FREE mode writes directly");
 
+    // ASK: idempotent retries, auto-execute after approval, primary-only A
+    {
+        const char *req_auto =
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\","
+            "\"params\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"switch/ai/auto.txt\","
+            "\"content\":\"auto gate\"}}}";
+        mcpui_set_mode(MCP_RW_ASK);
+        CHECK(call(req_auto, &ctx) == 200
+              && strstr(out, "\\\"requires_confirmation\\\":true")
+              && strstr(out, "\\\"remaining_seconds\\\":"),
+              "ASK queues write with remaining_seconds");
+        char tok[16] = {0};
+        const char *t = strstr(out, "\\\"token\\\":\\\"");
+        if (t) memcpy(tok, t + 12, 8);
+
+        // retrying the exact same call while waiting reuses the token
+        CHECK(call(req_auto, &ctx) == 200
+              && strstr(out, "already queued")
+              && strstr(out, tok) && mcpui_pending_state() == 1,
+              "identical retry reuses waiting token instead of busy");
+
+        // approval without token approves the card, server loop runs it
+        mcpui_approve(NULL);
+        CHECK(mcpui_pending_state() == 2, "approve(NULL) approves the MCP card");
+        mcpui_pending_tick(&ctx);
+        CHECK(mcpui_pending_state() == 4, "approved write executes on tick");
+        {
+            FILE *f = fopen("sdmc:/switch/ai/auto.txt", "rb");
+            CHECK(f != NULL, "ticked write landed on disk");
+            if (f){
+                char b[16] = {0};
+                fread(b, 1, 9, f);
+                fclose(f);
+                CHECK(strcmp(b, "auto gate") == 0, "ticked write content matches");
+            }
+        }
+
+        // check_write returns the cached result without re-running
+        {
+            char req[240];
+            snprintf(req, sizeof(req),
+                     "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"check_write\",\"arguments\":{\"token\":\"%.8s\"}}}",
+                     tok);
+            CHECK(call(req, &ctx) == 200 && strstr(out, "wrote")
+                  && !strstr(out, "requires_confirmation")
+                  && mcpui_pending_state() == 0,
+                  "check_write returns cached result after tick");
+        }
+
+        // same flow again, but fetched by retrying the write itself
+        CHECK(call(req_auto, &ctx) == 200 && strstr(out, "requires_confirmation"),
+              "same write can be queued again");
+        mcpui_approve(NULL);
+        mcpui_pending_tick(&ctx);
+        CHECK(mcpui_pending_state() == 4, "second approval executes on tick");
+        CHECK(call(req_auto, &ctx) == 200 && strstr(out, "wrote")
+              && mcpui_pending_state() == 0,
+              "retry after execution returns cached result");
+
+        // two pending cards: only the one shown first is approved by A
+        {
+            system("mkdir -p 'sdmc:/switch/.nxu_pending'");
+            char htok[40];
+            CHECK(mcpui_http_pending_create("上传 primary test",
+                  "[{\"tmp\":\"switch/.nxu_pending/primary_absent.bin\","
+                  "\"dest\":\"switch/ai/primary.bin\"}]",
+                  htok, sizeof(htok)) == 0, "http upload queued first");
+            CHECK(call("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\","
+                       "\"params\":{\"name\":\"write_file\",\"arguments\":{"
+                       "\"path\":\"switch/ai/auto2.txt\",\"content\":\"two\"}}}", &ctx) == 200
+                  && strstr(out, "requires_confirmation"), "MCP write queued second");
+            char tok2[16] = {0};
+            const char *t2 = strstr(out, "\\\"token\\\":\\\"");
+            if (t2) memcpy(tok2, t2 + 12, 8);
+            CHECK(mcpui_pending_primary() == 2, "earlier HTTP upload is the primary card");
+            mcpui_approve(NULL);
+            CHECK(mcpui_http_pending_state() == 2 && mcpui_pending_state() == 1,
+                  "A approves only the primary card");
+            mcpui_http_tick();   // resolves approved upload and clears the slot
+            CHECK(mcpui_http_pending_state() == 0 && mcpui_pending_primary() == 1,
+                  "MCP write becomes primary after upload resolves");
+            mcpui_deny(NULL);
+            CHECK(mcpui_pending_state() == 3, "X denies the remaining MCP card");
+            char req[240];
+            snprintf(req, sizeof(req),
+                     "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\","
+                     "\"params\":{\"name\":\"check_write\",\"arguments\":{\"token\":\"%.8s\"}}}",
+                     tok2);
+            CHECK(call(req, &ctx) == 200 && strstr(out, "denied")
+                  && mcpui_pending_state() == 0, "denied card reports denied");
+        }
+    }
+
     // HTTP write gate (used by PUT /files and multipart staging)
     {
         char reason[192];

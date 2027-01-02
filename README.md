@@ -183,7 +183,7 @@ curl -T myapp.nro "http://192.168.5.21:8080/files?path=switch/myapp.nro"
 | AI 权限模式 | MCP 写工具 | `PUT /files` 与网页上传 | DEL/MKDIR/REN（HTTP） |
 |---|---|---|---|
 | 自由写入 | 直接执行 | 直接落盘 | 直接执行 |
-| **确认后执行** | 排队 → 屏幕/网页确认 → 执行 | **暂存到 `switch/.nxu_pending/`，屏幕弹卡，按 A 落盘 / X 销毁（120 秒超时）** | 拒绝（提示切换模式） |
+| **确认后执行** | 排队 → 屏幕/网页确认 → 执行 | **暂存到 `switch/.nxu_pending/`，屏幕弹卡，按 A 落盘 / X 销毁（300 秒超时）** | 拒绝（提示切换模式） |
 | 只读 | 拒绝 | 拒绝 | 拒绝 |
 
 因此 AI **无法通过裸 HTTP 绕过确认**：就算它不走 MCP 工具、直接 `curl` 上传，
@@ -198,7 +198,7 @@ AI 写权限三态（**网页上有"AI write"按钮可随时切换**，Switch �
 | 模式 | 行为 |
 |---|---|
 | `free` | 写操作直接执行 |
-| **`ask first`（推荐）** | 写操作进入待确认队列，**Switch 屏幕显示"AI wants: …"，按 A 允许 / X 拒绝**；网页上也会弹出 Allow/Deny 按钮。AI 用 `check_write` 轮询，批准后自动执行，120 秒不确认自动过期 |
+| **`ask first`（推荐）** | 写操作进入待确认队列，**Switch 屏幕显示"AI wants: …"，按 A 允许 / X 拒绝**；网页上也会弹出 Allow/Deny 按钮。AI 用 `check_write` 轮询；**按 A / Allow 后服务端立即执行并缓存结果**，`check_write`（或重试同一次调用）直接取结果；300 秒不确认自动过期。等待中重复发送同一请求会返回同一 token，不会报"队列忙" |
 | `read-only` | AI 所有写操作直接拒绝 |
 
 实现方式：AI 调用写工具时返回 `requires_confirmation` + token → 用户在 Switch 屏幕（A/X）

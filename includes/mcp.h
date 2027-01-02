@@ -63,15 +63,31 @@ McpContext nxu_mcp_context(void);
 int   mcpui_get_mode(void);
 void  mcpui_set_mode(int mode);
 
+// Seconds an unapproved write/upload stays queued before it is discarded.
+#define MCP_PENDING_TTL 300
+
 // Pending write confirmation, for UI display and the web endpoint.
-// state: 0 = none, 1 = waiting, 2 = approved (not yet executed), 3 = denied.
+// state: 0 = none, 1 = waiting, 2 = approved (about to run),
+//        3 = denied, 4 = executed (result cached for check_write).
 int         mcpui_pending_state(void);
 const char *mcpui_pending_display(void);   // "write_file /switch/x.nro" or ""
 const char *mcpui_pending_token(void);
 
-// Resolve the pending write (NULL token = the current one).
+// Resolve the pending write (NULL token = whichever pending card the UI is
+// showing: the MCP write or the staged HTTP upload, earliest first).
 void mcpui_approve(const char *token);
 void mcpui_deny(const char *token);
+
+// Remaining seconds before an unapproved request expires (0 when none).
+int  mcpui_pending_remaining(void);
+int  mcpui_http_pending_remaining(void);
+// Which confirmation the screen/web should show right now:
+// 0 = none, 1 = MCP write, 2 = staged HTTP upload.
+int  mcpui_pending_primary(void);
+// Runs an approved MCP write as soon as the user presses A / Allow, caching
+// the tool result so check_write (or a retried identical call) returns it.
+// Call from the server loop. Safe to call when nothing is approved.
+void mcpui_pending_tick(McpContext *ctx);
 
 /* ---- Shared write guards (used by MCP tools AND the raw HTTP layer) ---- */
 
@@ -101,5 +117,5 @@ int         mcpui_http_pending_state(void);      // 0 none, 1 waiting, 2 approve
 const char *mcpui_http_pending_display(void);
 const char *mcpui_http_pending_token(void);
 // Must be called from the server thread periodically: executes approved
-// moves, deletes denied/expired staging files (TTL 120 s).
+// moves, deletes denied/expired staging files (TTL MCP_PENDING_TTL).
 void mcpui_http_tick(void);

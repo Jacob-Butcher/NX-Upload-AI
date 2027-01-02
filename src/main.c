@@ -201,6 +201,34 @@ static void format_size(long long bytes, char *out, size_t outsz){
 }
 
 static void draw_ui(void){
+    // Live transfer speed: sampled from the byte counter the server thread
+    // updates, twice per second, so the upload card never shows a dead 0 B/s.
+    {
+        static u64 sp_tick = 0;
+        static long sp_bytes = 0;
+        if (g.uploading && g.bytes_expected > 0){
+            u64 now = armGetSystemTick();
+            if (sp_tick == 0){
+                sp_tick = now;
+                sp_bytes = g.bytes_received;
+            } else {
+                u64 dt = now - sp_tick;
+                u64 freq = armGetSystemTickFreq();
+                if (dt >= freq / 2){
+                    long dx = g.bytes_received - sp_bytes;
+                    long long bps = dx > 0 ? (long long)dx * (long long)freq / (long long)dt : 0;
+                    g.speed_bps = bps > 0 ? (long)bps : 0;
+                    sp_tick = now;
+                    sp_bytes = g.bytes_received;
+                }
+            }
+        } else {
+            sp_tick = 0;
+            sp_bytes = 0;
+            g.speed_bps = 0;
+        }
+    }
+
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_RenderCopy(ren, wallpaper, NULL, NULL);
 
@@ -292,22 +320,24 @@ static void draw_ui(void){
     }
 
     // ---- middle card: pending confirmation / uploading / server off ----
-    int pending = (mcpui_pending_state() == 1) || (mcpui_http_pending_state() == 1);
+    int prim = mcpui_pending_primary();
+    int pending = (prim != 0);
     if (pending){
-        // MCP writes take the amber card first; staged HTTP uploads use the
-        // same card with their own description line.
-        const char *line1, *line2;
-        if (mcpui_pending_state() == 1){
-            line1 = "AI 请求写入，等待你确认（120 秒内有效）";
+        char title[96];
+        const char *line2;
+        if (prim == 1){
+            snprintf(title, sizeof(title), "AI 请求写入，等待你确认（剩余 %d 秒）",
+                     mcpui_pending_remaining());
             line2 = mcpui_pending_display();
         } else {
-            line1 = "上传请求待确认（120 秒内有效）";
+            snprintf(title, sizeof(title), "上传请求待确认（剩余 %d 秒）",
+                     mcpui_http_pending_remaining());
             line2 = mcpui_http_pending_display();
         }
         draw_glass(44, 340, SCREEN_W - 88, 96, 22, 44, 130);
         roundedRectangleRGBA(ren, 44, 340, SCREEN_W - 44, 436, 22, 255, 190, 90, 140);
         hlineRGBA(ren, 80, SCREEN_W - 130, 341, 255, 220, 150, 90);
-        draw_text(80, 350, line1, f_tiny, amber_dim);
+        draw_text(80, 350, title, f_tiny, amber_dim);
         snprintf(buf, sizeof(buf), "%.52s", line2);
         draw_text(80, 380, buf, f_sub, white);
         // A allow pill
