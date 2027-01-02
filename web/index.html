@@ -700,13 +700,25 @@ form.addEventListener('submit', async function(e){
     if(xhr.status>=200&&xhr.status<300){
       bar.style.width='100%';
       percent.textContent='100%';
-      progressLabel.textContent='Upload complete';
-      status.textContent = xhr.responseText.trim() || 'Upload complete.';
-      status.className='success';
-      fm.load(fm.cwd);
+      const msg = (xhr.responseText || '').trim();
+      if (msg.indexOf('已暂存') === 0){
+        // Confirm mode: nothing has landed yet. The file sits in the
+        // staging area until the user presses A on the Switch (or Allow
+        // in the banner), so don't pretend the upload is complete.
+        progressLabel.textContent='已暂存，等待确认';
+        status.textContent = msg;
+        status.className='';
+        aiPoll();
+      } else {
+        progressLabel.textContent='Upload complete';
+        status.textContent = msg || 'Upload complete.';
+        status.className='success';
+        fm.load(fm.cwd);
+      }
     }else{
       progressLabel.textContent='Upload failed';
-      status.textContent='Server returned HTTP '+xhr.status;
+      const msg = (xhr.responseText || '').trim();
+      status.textContent = msg || ('Server returned HTTP '+xhr.status);
       status.className='error';
     }
     upload.disabled=false;
@@ -944,6 +956,7 @@ async function aiCmd(cmd){
 }
 
 let aiPollBusy = false;
+let aiLastHState = 0;
 async function aiPoll(){
     if (aiPollBusy) return;
     aiPollBusy = true;
@@ -965,6 +978,11 @@ async function aiPoll(){
             } else {
                 aiPendingBox.style.display = 'none';
             }
+            // A staged upload just got approved / denied / expired on the
+            // Switch: reload the listing so the landed file shows up.
+            const hs = +hstate || 0;
+            if (aiLastHState === 1 && hs === 0 && fm.loaded) fm.load(fm.cwd);
+            aiLastHState = hs;
         }
     } catch (e){ /* server busy with a transfer; retry later */ }
     aiPollBusy = false;

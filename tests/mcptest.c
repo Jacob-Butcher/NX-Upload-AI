@@ -272,7 +272,9 @@ int main(void){
             CHECK(strcmp(cbuf, "STAGED") == 0, "staged content intact");
         }
 
-        // deny path destroys the staged file
+        // deny path destroys the staged file. The staging folder itself is
+        // dropped after each resolution, so recreate it before staging.
+        mkdir("sdmc:/switch/.nxu_pending", 0777);
         f = fopen("sdmc:/switch/.nxu_pending/test_stage2.bin", "wb");
         fwrite("BYE", 1, 3, f);
         fclose(f);

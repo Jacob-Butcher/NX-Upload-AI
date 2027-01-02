@@ -199,6 +199,24 @@ static int mp_process_headers(MultipartParser *mp){
         }
         mp->files_attempted++;
 
+        // The Switch fs driver reads/writes file names as CP932, so
+        // non-ASCII names (Chinese etc.) either fail to be created or
+        // exist without ever showing up in a listing. Reject such parts
+        // up front with EILSEQ so the HTTP layer can give a clear hint
+        // instead of a random ENOENT from fopen.
+        {
+            const unsigned char *q;
+            for (q = (const unsigned char *)fname; *q; q++){
+                if (*q >= 0x80) break;
+            }
+            if (*q){
+                mp->out = NULL;
+                mp->cur_slot = -1;
+                if (slot >= 0) mp->parts[slot].err = EILSEQ;
+                return 0;
+            }
+        }
+
         char dir[520];
         snprintf(dir, sizeof(dir), "%s", mp->dest_dir);
 

@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sys/select.h>
@@ -714,10 +715,15 @@ static void handle_client(int fd){
         size_t already = (size_t)(got - (body_start - req));
         if (already > (size_t)clen) already = (size_t)clen;
 
-        if (cfg_read_only){
+        // Hard read-only (config read_only=1) and the AI mode "read-only"
+        // chosen on the Switch screen / web page both close the browser
+        // upload channel. Without the second check a multipart POST slipped
+        // straight past the strictest AI mode (PUT /files already refuses).
+        if (cfg_read_only || mcpui_get_mode() == MCP_RW_RO){
             drain_body(fd, clen - (long long)body_already);
-            send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
-                         "Connection: close\r\n\r\nRead-only mode: uploads are disabled.\n");
+            send_str(fd, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                         "Connection: close\r\n\r\n"
+                         "AI 权限为只读模式：上传已锁定。按 Y 切换模式后再试。\n");
             return;
         }
 
@@ -726,6 +732,7 @@ static void handle_client(int fd){
         // scripts may omit it and get cfg_upload_dir instead.
         char dest_base[512];
         char orig_dest_rel[512] = "";   // requested destination, relative to root
+        char stage_rel[64] = "";        // unique pending subfolder (ASK mode)
         int queue_upload = 0;           // 1 = stage into .nxu_pending, confirm on screen
         {
             char upload_dir[256] = {0};
@@ -771,9 +778,14 @@ static void handle_client(int fd){
             if (mcpui_get_mode() == MCP_RW_ASK){
                 // Stage the upload and let the user confirm on the screen,
                 // so AI agents cannot bypass the confirmation via raw HTTP.
+                // Every upload gets its own unique subfolder: a second
+                // upload arriving while one is still waiting can no longer
+                // overwrite the files the pending confirmation points at.
                 queue_upload = 1;
-                make_dirs("switch/.nxu_pending");
-                snprintf(dest_base, sizeof(dest_base), "%sswitch/.nxu_pending", cfg_root);
+                snprintf(stage_rel, sizeof(stage_rel), "switch/.nxu_pending/%08x",
+                         (unsigned)(armGetSystemTick() & 0xffffffffu));
+                make_dirs(stage_rel);
+                snprintf(dest_base, sizeof(dest_base), "%s%s", cfg_root, stage_rel);
             }
         }
 
@@ -858,6 +870,7 @@ static void handle_client(int fd){
             // The parser rejected the body: a bad boundary, or a part that
             // could not be committed. Drain what is left and answer, so the
             // browser shows a real message instead of a connection error.
+            if (queue_upload && stage_rel[0]) delete_path(stage_rel);
             drain_body(fd, clen - processed);
             send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
                          "Connection: close\r\n\r\nUpload failed: the file could not be saved.\n");
@@ -865,9 +878,11 @@ static void handle_client(int fd){
         }
         if (aborted){
             // The client disconnected mid-body. There is no one to answer.
+            if (queue_upload && stage_rel[0]) delete_path(stage_rel);
             return;
         }
         if (!success){
+            if (queue_upload && stage_rel[0]) delete_path(stage_rel);
             send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
                          "Connection: close\r\n\r\nUpload failed: incomplete request.\n");
             return;
@@ -879,7 +894,7 @@ static void handle_client(int fd){
             // In ASK mode the files just landed in the staging folder; queue
             // them for on-screen confirmation instead of reporting success.
             if (queue_upload && success && mp.files_saved > 0){
-                char pairs[2048];
+                char pairs[3072];
                 int po = 0;
                 pairs[po++] = '['; pairs[po] = 0;
                 int logged2 = mp.files_attempted < MAX_PART_LOG
@@ -893,8 +908,8 @@ static void handle_client(int fd){
                         safe[si++] = (*q == '"' || *q == '\\') ? '_' : *q;
                     safe[si] = 0;
                     int n = snprintf(pairs + po, sizeof(pairs) - po,
-                        "%s{\"tmp\":\"switch/.nxu_pending/%s\",\"dest\":\"%.240s/%s\"}",
-                        po > 1 ? "," : "", safe, orig_dest_rel, safe);
+                        "%s{\"tmp\":\"%s/%s\",\"dest\":\"%.240s/%s\"}",
+                        po > 1 ? "," : "", stage_rel, safe, orig_dest_rel, safe);
                     if (n > 0 && po + n < (int)sizeof(pairs) - 2) po += n;
                 }
                 snprintf(pairs + po, sizeof(pairs) - po, "]");
@@ -909,23 +924,49 @@ static void handle_client(int fd){
                     for (int i = 0; i < logged2; i++){
                         if (!mp.parts[i].ok) continue;
                         char tmp_rel[320];
-                        snprintf(tmp_rel, sizeof(tmp_rel), "switch/.nxu_pending/%s",
-                                 mp.parts[i].name);
+                        snprintf(tmp_rel, sizeof(tmp_rel), "%s/%s",
+                                 stage_rel, mp.parts[i].name);
                         delete_path(tmp_rel);
                     }
                     drain_body(fd, clen - processed);
+                    if (stage_rel[0]) delete_path(stage_rel);
                     send_str(fd, "HTTP/1.1 409 Conflict\r\nContent-Type: text/plain; charset=utf-8\r\n"
                                  "Connection: close\r\n\r\n确认队列正忙，请稍后重试。\n");
                     return;
                 }
-                send_str(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-                             "Connection: close\r\n\r\n"
-                             "已暂存：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n");
+                // Tell the browser about every file that did not make it
+                // into staging as well (e.g. Chinese names rejected).
+                char note[1024];
+                int nl = snprintf(note, sizeof(note),
+                    "已暂存 %d 个文件：请在 Switch 屏幕按 A 允许或 X 拒绝（120 秒内有效）。\n",
+                    mp.files_saved);
+                if (mp.files_attempted > mp.files_saved){
+                    for (int i = 0; i < logged2 && nl < (int)sizeof(note) - 160; i++){
+                        if (mp.parts[i].ok) continue;
+                        if (mp.parts[i].err == EILSEQ)
+                            nl += snprintf(note + nl, sizeof(note) - nl,
+                                "  %s: 未上传（文件名含中文/非 ASCII 字符，Switch 系统不支持），请改成英文或数字名后重试。\n",
+                                mp.parts[i].name);
+                        else
+                            nl += snprintf(note + nl, sizeof(note) - nl,
+                                "  %s: 未上传（%s）\n", mp.parts[i].name,
+                                mp.parts[i].err ? strerror(mp.parts[i].err) : "not saved");
+                    }
+                }
+                char resp[1400];
+                int rl = snprintf(resp, sizeof(resp),
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    "Connection: close\r\n\r\n%s", note);
+                send_all(fd, resp, (size_t)rl);
                 return;
             }
 
             char body[4096];
             int bl = 0;
+            // Reached only when nothing was queued for confirmation. In
+            // ASK mode that means every part failed (files_saved == 0), so
+            // drop this upload's empty staging folder right away.
+            if (queue_upload && stage_rel[0]) delete_path(stage_rel);
             #define APPEND(...) do { \
                 if (bl >= 0 && (size_t)bl < sizeof(body)){ \
                     int _n = snprintf(body + bl, sizeof(body) - bl, __VA_ARGS__); \
@@ -942,7 +983,10 @@ static void handle_client(int fd){
             for (int i = 0; i < logged; i++){
                 if (!mp.parts[i].ok){
                     if (failed == 0) APPEND("Failed:\n");
-                    if (mp.parts[i].err)
+                    if (mp.parts[i].err == EILSEQ)
+                        APPEND("  %s: 文件名含中文/非 ASCII 字符（Switch 系统按 CP932 处理文件名，不支持），请改成英文或数字文件名\n",
+                               mp.parts[i].name);
+                    else if (mp.parts[i].err)
                         APPEND("  %s: %s\n", mp.parts[i].name,
                                strerror(mp.parts[i].err));
                     else
@@ -1013,6 +1057,12 @@ static void handle_client(int fd){
         }
         int queue = (mode == MCP_RW_ASK);
 
+        // File name (last path segment) used for the non-ASCII check and
+        // for naming the staged copy. rel is NUL-terminated and owned by
+        // this request, so the pointer stays valid.
+        const char *base = strrchr(rel, '/');
+        base = base ? base + 1 : rel;
+
         char clen_s[32];
         if (copy_header_value(headers, "Content-Length", clen_s, sizeof(clen_s)) != 0){
             send_str(fd, "HTTP/1.1 411 Length Required\r\nConnection: close\r\n\r\n");
@@ -1023,6 +1073,22 @@ static void handle_client(int fd){
             drain_body(fd, 0);
             send_str(fd, "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n");
             return;
+        }
+        // Non-ASCII file names (Chinese etc.) are rejected up front: the
+        // fs driver handles names as CP932 and fails unpredictably (ENOENT,
+        // or a file that exists but never shows up in directory listings).
+        {
+            const unsigned char *q;
+            for (q = (const unsigned char *)base; *q; q++)
+                if (*q >= 0x80) break;
+            if (*q){
+                drain_body(fd, clen);
+                send_str(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                             "Connection: close\r\n\r\n"
+                             "文件名含中文或非 ASCII 字符：Switch 系统按 CP932 处理文件名，"
+                             "不支持中文名。请改成英文或数字文件名后再上传。\n");
+                return;
+            }
         }
         {
             long long freeb = storage_free_bytes();
@@ -1041,12 +1107,8 @@ static void handle_client(int fd){
 
         // Decide where the bytes land.
         char target_rel[600];
-        const char *base = strrchr(rel, '/');
-        base = base ? base + 1 : rel;
         if (queue){
             make_dirs("switch/.nxu_pending");
-            const char *base = strrchr(rel, '/');
-            base = base ? base + 1 : rel;
             snprintf(target_rel, sizeof(target_rel), "switch/.nxu_pending/%08x_%s",
                      (unsigned)(armGetSystemTick() & 0xffffffffu), base);
         } else {

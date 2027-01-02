@@ -419,6 +419,17 @@ int mcp_safe_rel(const char *rel){
     return 1;
 }
 
+// True when s contains bytes outside ASCII. The Switch fs driver treats
+// file names as CP932, so non-ASCII names (Chinese etc.) cannot be stored
+// reliably: creation may fail, or the file exists but never shows up in
+// a directory listing. Every write tool rejects them up front.
+static int has_non_ascii(const char *s){
+    for (const unsigned char *q = (const unsigned char *)s; *q; q++){
+        if (*q >= 0x80) return 1;
+    }
+    return 0;
+}
+
 // Returns 1 when rel falls under a protected prefix from cfg_protect.
 // Matching is case-insensitive and segment-aware: "Nintendo" protects
 // "Nintendo/Album" but not "NintendoFan".
@@ -677,6 +688,11 @@ static void http_resolve(int approved){
             delete_path(tmp);
         }
     }
+    // Everything staged has been moved or deleted; drop the staging
+    // folder as a whole, including the per-upload subfolders and any
+    // directory skeleton a folder upload created inside it. Otherwise
+    // those empty folders accumulated forever.
+    delete_path("switch/.nxu_pending");
     free(pairs);
 }
 
@@ -897,6 +913,10 @@ static void tool_write_file(const char *root, const char *args, OutBuf *o,
         reply_text(root, o, "missing, invalid or escaping 'path'", 1);
         return;
     }
+    if (has_non_ascii(path)){
+        reply_text(root, o, "文件名含中文或非 ASCII 字符：Switch 系统按 CP932 处理文件名，无法可靠支持中文名，请改成英文或数字文件名", 1);
+        return;
+    }
     char why[160];
     if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
@@ -966,6 +986,10 @@ static void tool_make_directory(const char *root, const char *args, OutBuf *o,
         reply_text(root, o, "missing, invalid or escaping 'path'", 1);
         return;
     }
+    if (has_non_ascii(path)){
+        reply_text(root, o, "文件夹名含中文或非 ASCII 字符：Switch 系统按 CP932 处理文件名，无法可靠支持中文名，请改成英文或数字名", 1);
+        return;
+    }
     char why[160];
     if (mcp_hard_blocked(path, why, sizeof(why))){
         reply_text(root, o, why, 1);
@@ -1033,6 +1057,10 @@ static void tool_move_file(const char *root, const char *args, OutBuf *o,
     if (mcp_hard_blocked(from, why, sizeof(why)) ||
         mcp_hard_blocked(to, why, sizeof(why))){
         reply_text(root, o, why, 1);
+        return;
+    }
+    if (has_non_ascii(to)){
+        reply_text(root, o, "目标名含中文或非 ASCII 字符：Switch 系统按 CP932 处理文件名，无法可靠支持中文名，请改成英文或数字名", 1);
         return;
     }
     char disp[600];

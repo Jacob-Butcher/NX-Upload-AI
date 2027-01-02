@@ -209,6 +209,11 @@ AI 写权限三态（**网页上有"AI write"按钮可随时切换**，Switch �
 下载后自动校验 NRO 头、失败即删残留文件；`log=1` 时所有请求（含 MCP）写入日志文件。
 
 限制：
+- **文件名仅支持 ASCII**：Switch 官方 fs 驱动按 CP932（日文代码页）处理 FAT/exFAT 文件名，
+  中文等非 ASCII 文件名无法可靠创建或枚举（表现为 `No such file or directory`，或文件写进去了
+  却不出现在目录列表里）。本应用在网页上传、`PUT /files` 与 MCP 写工具里会直接拒绝非 ASCII
+  文件名并提示改成英文或数字名，避免产生"看不见"的文件。确实需要原生中文文件名时只能依赖
+  第三方文件系统代码页补丁（如 `fs-codepage`），风险自负。
 - 本应用是前台 `.nro`：退出或按 X 停止后服务即关闭；若要开机常驻与按键注入，
   需要 Atmosphère sysmodule（推荐 [sys-autopilot](https://github.com/o0Zz/sys-autopilot)）。
 - `download_nro` 仅支持明文 `http://` 局域网地址；公网/HTTPS 下载请先在 PC 上准备好
